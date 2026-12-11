@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Environment variables (keep Firebase keys private)
+.env
+.env.local
+
+# Logs & OS files
+*.log
+.DS_Store

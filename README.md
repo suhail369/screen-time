@@ -11,6 +11,10 @@ A responsive, mobile-first web app to track, limit, and analyze daily screen tim
 - **Local Demo Mode:** Works immediately out of the box without API keys using `localStorage` (with cross-tab sync and sample 7-day history).
 - **2× Double-Penalty Rollover Engine:** Watching past the daily limit automatically deducts `2×` the overwatch minutes from tomorrow's allowance (configurable between multi-day debt carry-over or clamping at `0` minutes).
 - **Separate Child Accounts & Pages:** Rehaan and Jahaan each have their own isolated page/account (`?profile=rehaan` and `?profile=jahaan`) protected by their own 4-digit PIN (defaults: Rehaan `1111`, Jahaan `2222`), so neither child can start, pause, or stop the other's timer.
+- **Study Time Tracker Module (Teal Tab):**
+  - Open-ended count-up stopwatch (`00:00:00`) for both kids with **Start**, **Pause/Resume**, and **Stop & Log Time** controls synced via Firestore (`screentime/shared/study_sessions`).
+  - Quick **Subject & Reflection Notes** modal on log so kids can record what they studied, distractions, and improvements.
+  - **Daily, Weekly, Monthly & Yearly** study analytics with automatic **Potential Time Saved (at 2× speed / 50%)** calculations and reflection history.
 - **PIN-Protected Parent Admin Mode (Default PIN: `1234`):**
   - Open **Parent Dashboard** (`?profile=parent`) to monitor both kids live, remotely **Pause** or **Force Stop** active timers, and manage all rules & PINs.
   - Set **Custom Day Overrides** for weekends, holidays, or special occasions (single day or date range).

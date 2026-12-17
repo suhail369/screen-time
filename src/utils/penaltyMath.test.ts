@@ -37,10 +37,25 @@ function createBaseState(overrides?: Partial<AppState>): AppState {
         currentSessionFirstStart: null,
       },
     },
+    studyTimers: {
+      rehaan: {
+        childId: 'rehaan',
+        sessionStartTime: null,
+        accumulatedSeconds: 0,
+        currentSessionFirstStart: null,
+      },
+      jahaan: {
+        childId: 'jahaan',
+        sessionStartTime: null,
+        accumulatedSeconds: 0,
+        currentSessionFirstStart: null,
+      },
+    },
     overrides: [],
     adjustments: [],
     forgivenPenalties: [],
     sessions: [],
+    studySessions: [],
     updatedAt: 0,
     ...overrides,
   };

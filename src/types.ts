@@ -69,6 +69,31 @@ export interface SessionLog {
   note?: string;
 }
 
+export interface StudyTimerState {
+  childId: ChildId;
+  /** UTC epoch ms when current active study segment started, or null if paused/idle */
+  sessionStartTime: number | null;
+  /** Seconds accumulated while paused in the current unlogged study session */
+  accumulatedSeconds: number;
+  /** UTC epoch ms when the current study session first started */
+  currentSessionFirstStart: number | null;
+}
+
+export interface StudySessionLog {
+  id: string;
+  childId: ChildId;
+  childName: string;
+  date: string; // YYYY-MM-DD (local date of session)
+  startTime: number; // UTC epoch ms
+  endTime: number; // UTC epoch ms
+  durationSeconds: number;
+  durationMinutes: number;
+  notes: string;
+  subject?: string;
+}
+
+export type StudyPeriod = 'daily' | 'weekly' | 'monthly' | 'yearly';
+
 export interface ForgivenPenalty {
   childId: ChildId;
   date: string; // YYYY-MM-DD
@@ -77,6 +102,7 @@ export interface ForgivenPenalty {
 export interface SharedConfigState {
   rules: GlobalRules;
   timers: Record<ChildId, LiveTimerState>;
+  studyTimers: Record<ChildId, StudyTimerState>;
   overrides: DayOverride[];
   adjustments: ManualAdjustment[];
   forgivenPenalties: ForgivenPenalty[];
@@ -85,6 +111,7 @@ export interface SharedConfigState {
 
 export interface AppState extends SharedConfigState {
   sessions: SessionLog[];
+  studySessions: StudySessionLog[];
 }
 
 export interface DailyComputation {

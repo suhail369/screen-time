@@ -56,6 +56,28 @@ export function formatCountdown(totalSeconds: number): string {
 }
 
 /**
+ * Formats seconds always as HH:MM:SS for count-up study stopwatch.
+ */
+export function formatStopwatch(totalSeconds: number): string {
+  const abs = Math.max(0, Math.floor(Math.abs(totalSeconds)));
+  const hrs = Math.floor(abs / 3600);
+  const mins = Math.floor((abs % 3600) / 60);
+  const secs = abs % 60;
+  return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+/**
+ * Formats seconds as human-readable "Xh Ym" (e.g., "2h 00m", "45m", "1h 15m").
+ */
+export function formatDurationSummary(totalSeconds: number): string {
+  const totalMins = Math.round(Math.max(0, totalSeconds) / 60);
+  if (totalMins < 60) return `${totalMins}m`;
+  const h = Math.floor(totalMins / 60);
+  const m = totalMins % 60;
+  return `${h}h ${String(m).padStart(2, '0')}m`;
+}
+
+/**
  * Formats an epoch timestamp into readable local time (e.g., "4:15 PM").
  */
 export function formatClockTime(epochMs: number): string {

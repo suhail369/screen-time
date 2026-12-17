@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Lock, X } from 'lucide-react';
 
 interface PinModalProps {
   isOpen: boolean;
   title?: string;
   subtitle?: string;
+  summaryNode?: ReactNode;
   expectedPins: string[];
   onSuccess: () => void;
   onClose: () => void;
@@ -12,8 +13,9 @@ interface PinModalProps {
 
 export function PinModal({
   isOpen,
-  title = 'Enter PIN',
+  title = 'Enter Password',
   subtitle = 'Enter your 4-digit PIN to continue',
+  summaryNode,
   expectedPins,
   onSuccess,
   onClose,
@@ -36,7 +38,7 @@ export function PinModal({
     if (expectedPins.includes(candidate)) {
       onSuccess();
     } else {
-      setError('Incorrect PIN. Please try again.');
+      setError('Incorrect password PIN. Please try again.');
       setPin('');
     }
   };
@@ -53,7 +55,7 @@ export function PinModal({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
-      <div className="w-full max-w-xs rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 relative">
+      <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-6 relative max-h-[92vh] overflow-y-auto">
         <button
           type="button"
           onClick={onClose}
@@ -63,13 +65,16 @@ export function PinModal({
           <X className="w-4 h-4" />
         </button>
 
-        <div className="flex flex-col items-center text-center mb-5">
+        <div className="flex flex-col items-center text-center mb-4">
           <div className="w-11 h-11 rounded-2xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 flex items-center justify-center mb-3">
             <Lock className="w-5 h-5" />
           </div>
           <h2 className="text-lg font-bold">{title}</h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">{subtitle}</p>
         </div>
+
+        {/* Optional Weekly Summary Preview when opening a child card */}
+        {summaryNode && <div className="mb-4">{summaryNode}</div>}
 
         {/* Hidden keyboard input for desktop typing */}
         <input

@@ -19,9 +19,11 @@ import type {
   ManualAdjustment,
   SessionLog,
   SharedConfigState,
+  StudySessionLog,
+  StudyTimerState,
 } from '../types';
 import { toLocalDateKey } from '../utils/date';
-import { getActiveSegmentSeconds } from '../utils/penaltyMath';
+import { CHILDREN, getActiveSegmentSeconds } from '../utils/penaltyMath';
 import { createDemoSeedState, createInitialConfigState } from './demoSeed';
 import { getFirestoreDb, isCloudConfigured } from './firebase';
 
@@ -29,6 +31,7 @@ const LOCAL_STORAGE_KEY = 'screentime_tracker_state_v1';
 const CONFIG_COLLECTION = 'screentime';
 const CONFIG_DOC_ID = 'shared';
 const SESSIONS_SUBCOLLECTION = 'sessions';
+const STUDY_SESSIONS_SUBCOLLECTION = 'study_sessions';
 
 export type SyncStatus = 'cloud-live' | 'cloud-connecting' | 'cloud-error' | 'demo-local';
 
@@ -45,6 +48,13 @@ function generateId(prefix: string): string {
 }
 
 function normalizeConfigState<T extends SharedConfigState>(cfg: T): T {
+  const defaultStudyTimer = (childId: ChildId): StudyTimerState => ({
+    childId,
+    sessionStartTime: null,
+    accumulatedSeconds: 0,
+    currentSessionFirstStart: null,
+  });
+
   return {
     ...cfg,
     rules: {
@@ -56,6 +66,18 @@ function normalizeConfigState<T extends SharedConfigState>(cfg: T): T {
       jahaanPin: cfg.rules.jahaanPin ?? '2222',
       requireChildPin: cfg.rules.requireChildPin ?? true,
     },
+    studyTimers: {
+      rehaan: cfg.studyTimers?.rehaan ?? defaultStudyTimer('rehaan'),
+      jahaan: cfg.studyTimers?.jahaan ?? defaultStudyTimer('jahaan'),
+    },
+  };
+}
+
+function normalizeLocalAppState(parsed: AppState): AppState {
+  return {
+    ...normalizeConfigState(parsed),
+    sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+    studySessions: Array.isArray(parsed.studySessions) ? parsed.studySessions : [],
   };
 }
 
@@ -65,7 +87,7 @@ function readLocalState(): AppState {
     if (raw) {
       const parsed = JSON.parse(raw) as AppState;
       if (parsed && parsed.rules && parsed.timers) {
-        return normalizeConfigState(parsed);
+        return normalizeLocalAppState(parsed);
       }
     }
   } catch {
@@ -105,7 +127,7 @@ export function subscribeToAppState(callbacks: SyncSubscriptionCallbacks): () =>
     const onStorage = (e: StorageEvent) => {
       if (e.key === LOCAL_STORAGE_KEY && e.newValue) {
         try {
-          callbacks.onState(normalizeConfigState(JSON.parse(e.newValue) as AppState));
+          callbacks.onState(normalizeLocalAppState(JSON.parse(e.newValue) as AppState));
         } catch {
           // Ignore malformed storage payload
         }
@@ -123,9 +145,17 @@ export function subscribeToAppState(callbacks: SyncSubscriptionCallbacks): () =>
   const configRef = doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID);
   const sessionsRef = collection(db, CONFIG_COLLECTION, CONFIG_DOC_ID, SESSIONS_SUBCOLLECTION);
   const sessionsQuery = query(sessionsRef, orderBy('startTime', 'desc'));
+  const studySessionsRef = collection(
+    db,
+    CONFIG_COLLECTION,
+    CONFIG_DOC_ID,
+    STUDY_SESSIONS_SUBCOLLECTION
+  );
+  const studySessionsQuery = query(studySessionsRef, orderBy('startTime', 'desc'));
 
   let latestConfig: SharedConfigState | null = null;
   let latestSessions: SessionLog[] = [];
+  let latestStudySessions: StudySessionLog[] = [];
   let initializingDoc = false;
 
   const emitCombined = () => {
@@ -134,6 +164,7 @@ export function subscribeToAppState(callbacks: SyncSubscriptionCallbacks): () =>
     callbacks.onState({
       ...latestConfig,
       sessions: latestSessions,
+      studySessions: latestStudySessions,
     });
   };
 
@@ -174,9 +205,21 @@ export function subscribeToAppState(callbacks: SyncSubscriptionCallbacks): () =>
     }
   );
 
+  const unsubStudySessions = onSnapshot(
+    studySessionsQuery,
+    (snap) => {
+      latestStudySessions = snap.docs.map((d) => d.data() as StudySessionLog);
+      emitCombined();
+    },
+    (err) => {
+      callbacks.onStatus('cloud-error', err.message);
+    }
+  );
+
   return () => {
     unsubConfig();
     unsubSessions();
+    unsubStudySessions();
   };
 }
 
@@ -184,7 +227,7 @@ async function saveConfigPartial(
   currentState: AppState,
   updater: (config: SharedConfigState) => SharedConfigState
 ): Promise<void> {
-  const { sessions: _sessions, ...currentConfig } = currentState;
+  const { sessions: _sessions, studySessions: _studySessions, ...currentConfig } = currentState;
   const nextConfig = updater({
     ...currentConfig,
     updatedAt: Date.now(),
@@ -195,6 +238,7 @@ async function saveConfigPartial(
     const nextApp: AppState = {
       ...nextConfig,
       sessions: currentState.sessions,
+      studySessions: currentState.studySessions,
     };
     writeLocalState(nextApp);
     notifyLocalListeners(nextApp);
@@ -210,7 +254,7 @@ async function persistSessionAndConfig(
   newSession: SessionLog | null,
   updater: (config: SharedConfigState) => SharedConfigState
 ): Promise<void> {
-  const { sessions, ...currentConfig } = currentState;
+  const { sessions, studySessions, ...currentConfig } = currentState;
   const nextConfig = updater({
     ...currentConfig,
     updatedAt: Date.now(),
@@ -222,6 +266,7 @@ async function persistSessionAndConfig(
     const nextApp: AppState = {
       ...nextConfig,
       sessions: nextSessions,
+      studySessions,
     };
     writeLocalState(nextApp);
     notifyLocalListeners(nextApp);
@@ -511,7 +556,7 @@ export async function deleteSessionLog(state: AppState, sessionId: string): Prom
 }
 
 export async function importFullAppState(imported: AppState): Promise<void> {
-  const { sessions, ...config } = imported;
+  const { sessions, studySessions = [], ...config } = imported;
   const normalizedConfig: SharedConfigState = normalizeConfigState({
     ...config,
     updatedAt: Date.now(),
@@ -522,18 +567,25 @@ export async function importFullAppState(imported: AppState): Promise<void> {
     const nextApp: AppState = {
       ...normalizedConfig,
       sessions: [...sessions].sort((a, b) => b.startTime - a.startTime),
+      studySessions: [...studySessions].sort((a, b) => b.startTime - a.startTime),
     };
     writeLocalState(nextApp);
     notifyLocalListeners(nextApp);
     return;
   }
 
-  // Replace Firestore config and sync sessions
+  // Replace Firestore config and sync screen + study sessions
   const existingSnap = await getDocs(
     collection(db, CONFIG_COLLECTION, CONFIG_DOC_ID, SESSIONS_SUBCOLLECTION)
   );
+  const existingStudySnap = await getDocs(
+    collection(db, CONFIG_COLLECTION, CONFIG_DOC_ID, STUDY_SESSIONS_SUBCOLLECTION)
+  );
   const batch = writeBatch(db);
   for (const d of existingSnap.docs) {
+    batch.delete(d.ref);
+  }
+  for (const d of existingStudySnap.docs) {
     batch.delete(d.ref);
   }
   batch.set(doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID), normalizedConfig);
@@ -543,7 +595,174 @@ export async function importFullAppState(imported: AppState): Promise<void> {
       s
     );
   }
+  for (const st of studySessions) {
+    batch.set(
+      doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID, STUDY_SESSIONS_SUBCOLLECTION, st.id),
+      st
+    );
+  }
   await batch.commit();
+}
+
+/* ============================================================================
+ * Study Time Tracker Actions (Open-Ended Stopwatch + Reflection Logs)
+ * ========================================================================== */
+
+export async function startStudyTimer(state: AppState, childId: ChildId): Promise<void> {
+  const nowMs = Date.now();
+  const prev = state.studyTimers[childId];
+  if (prev.sessionStartTime !== null) return;
+
+  const nextTimer: StudyTimerState = {
+    ...prev,
+    sessionStartTime: nowMs,
+    currentSessionFirstStart: prev.currentSessionFirstStart ?? nowMs,
+  };
+
+  await saveConfigPartial(state, (cfg) => ({
+    ...cfg,
+    studyTimers: { ...cfg.studyTimers, [childId]: nextTimer },
+  }));
+}
+
+export async function pauseStudyTimer(state: AppState, childId: ChildId): Promise<void> {
+  const nowMs = Date.now();
+  const prev = state.studyTimers[childId];
+  if (prev.sessionStartTime === null) return;
+
+  const segmentSecs = Math.max(0, Math.floor((nowMs - prev.sessionStartTime) / 1000));
+  const nextTimer: StudyTimerState = {
+    ...prev,
+    sessionStartTime: null,
+    accumulatedSeconds: prev.accumulatedSeconds + segmentSecs,
+  };
+
+  await saveConfigPartial(state, (cfg) => ({
+    ...cfg,
+    studyTimers: { ...cfg.studyTimers, [childId]: nextTimer },
+  }));
+}
+
+export async function stopAndLogStudyTimer(
+  state: AppState,
+  childId: ChildId,
+  notes: string,
+  subject?: string
+): Promise<void> {
+  const nowMs = Date.now();
+  const prev = state.studyTimers[childId];
+  const runningSecs =
+    prev.sessionStartTime !== null
+      ? Math.max(0, Math.floor((nowMs - prev.sessionStartTime) / 1000))
+      : 0;
+  const totalSeconds = Math.max(1, prev.accumulatedSeconds + runningSecs);
+
+  const startTs = prev.currentSessionFirstStart ?? nowMs - totalSeconds * 1000;
+  const newStudySession: StudySessionLog = {
+    id: generateId('study'),
+    childId,
+    childName: CHILDREN[childId].name,
+    date: toLocalDateKey(startTs),
+    startTime: startTs,
+    endTime: nowMs,
+    durationSeconds: totalSeconds,
+    durationMinutes: Math.round((totalSeconds / 60) * 10) / 10,
+    notes: notes.trim(),
+    ...(subject?.trim() ? { subject: subject.trim() } : {}),
+  };
+
+  const nextTimer: StudyTimerState = {
+    childId,
+    sessionStartTime: null,
+    accumulatedSeconds: 0,
+    currentSessionFirstStart: null,
+  };
+
+  const { sessions, studySessions, ...currentConfig } = state;
+  const nextConfig: SharedConfigState = {
+    ...currentConfig,
+    studyTimers: { ...currentConfig.studyTimers, [childId]: nextTimer },
+    updatedAt: nowMs,
+  };
+
+  const db = getFirestoreDb();
+  if (!isCloudConfigured || !db) {
+    const nextApp: AppState = {
+      ...nextConfig,
+      sessions,
+      studySessions: [newStudySession, ...studySessions],
+    };
+    writeLocalState(nextApp);
+    notifyLocalListeners(nextApp);
+    return;
+  }
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID), nextConfig);
+  batch.set(
+    doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID, STUDY_SESSIONS_SUBCOLLECTION, newStudySession.id),
+    newStudySession
+  );
+  await batch.commit();
+}
+
+export async function upsertStudySessionLog(
+  state: AppState,
+  session: Omit<StudySessionLog, 'id'> & { id?: string }
+): Promise<void> {
+  const finalSession: StudySessionLog = {
+    ...session,
+    id: session.id || generateId('study'),
+  };
+
+  const db = getFirestoreDb();
+  if (!isCloudConfigured || !db) {
+    const exists = state.studySessions.some((s) => s.id === finalSession.id);
+    const nextStudy = exists
+      ? state.studySessions.map((s) => (s.id === finalSession.id ? finalSession : s))
+      : [finalSession, ...state.studySessions];
+    nextStudy.sort((a, b) => b.startTime - a.startTime);
+    const nextApp: AppState = {
+      ...state,
+      studySessions: nextStudy,
+      updatedAt: Date.now(),
+    };
+    writeLocalState(nextApp);
+    notifyLocalListeners(nextApp);
+    return;
+  }
+
+  const ref = doc(
+    db,
+    CONFIG_COLLECTION,
+    CONFIG_DOC_ID,
+    STUDY_SESSIONS_SUBCOLLECTION,
+    finalSession.id
+  );
+  await setDoc(ref, finalSession);
+}
+
+export async function deleteStudySessionLog(state: AppState, sessionId: string): Promise<void> {
+  const db = getFirestoreDb();
+  if (!isCloudConfigured || !db) {
+    const nextApp: AppState = {
+      ...state,
+      studySessions: state.studySessions.filter((s) => s.id !== sessionId),
+      updatedAt: Date.now(),
+    };
+    writeLocalState(nextApp);
+    notifyLocalListeners(nextApp);
+    return;
+  }
+
+  const ref = doc(
+    db,
+    CONFIG_COLLECTION,
+    CONFIG_DOC_ID,
+    STUDY_SESSIONS_SUBCOLLECTION,
+    sessionId
+  );
+  await deleteDoc(ref);
 }
 
 export async function resetDemoData(): Promise<void> {

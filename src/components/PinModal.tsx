@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Lock, X } from 'lucide-react';
 
 interface PinModalProps {
@@ -13,7 +13,7 @@ interface PinModalProps {
 
 export function PinModal({
   isOpen,
-  title = 'Enter Password',
+  title = 'Enter PIN',
   subtitle = 'Enter your 4-digit PIN to continue',
   summaryNode,
   expectedPins,
@@ -22,36 +22,64 @@ export function PinModal({
 }: PinModalProps) {
   const [pin, setPin] = useState('');
   const [error, setError] = useState('');
-  const inputRef = useRef<HTMLInputElement>(null);
+
+  const submitPin = useCallback(
+    (candidate: string) => {
+      if (expectedPins.includes(candidate)) {
+        onSuccess();
+      } else {
+        setError('Incorrect PIN. Please try again.');
+        setPin('');
+      }
+    },
+    [expectedPins, onSuccess]
+  );
+
+  const handleDigit = useCallback(
+    (digit: string) => {
+      setPin((prev) => {
+        if (prev.length >= 4) return prev;
+        const next = prev + digit;
+        setError('');
+        if (next.length === 4) {
+          setTimeout(() => submitPin(next), 100);
+        }
+        return next;
+      });
+    },
+    [submitPin]
+  );
 
   useEffect(() => {
     if (isOpen) {
       setPin('');
       setError('');
-      setTimeout(() => inputRef.current?.focus(), 60);
     }
   }, [isOpen]);
 
+  // Support physical keyboard typing (0-9, Backspace, Escape) without an <input> element
+  // so macOS / iCloud Passwords autofill never triggers.
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key >= '0' && e.key <= '9') {
+        e.preventDefault();
+        handleDigit(e.key);
+      } else if (e.key === 'Backspace' || e.key === 'Delete') {
+        e.preventDefault();
+        setPin((p) => p.slice(0, -1));
+        setError('');
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, handleDigit, onClose]);
+
   if (!isOpen) return null;
-
-  const submitPin = (candidate: string) => {
-    if (expectedPins.includes(candidate)) {
-      onSuccess();
-    } else {
-      setError('Incorrect password PIN. Please try again.');
-      setPin('');
-    }
-  };
-
-  const handleDigit = (digit: string) => {
-    if (pin.length >= 4) return;
-    const next = pin + digit;
-    setPin(next);
-    setError('');
-    if (next.length === 4) {
-      setTimeout(() => submitPin(next), 100);
-    }
-  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
@@ -76,30 +104,8 @@ export function PinModal({
         {/* Optional Weekly Summary Preview when opening a child card */}
         {summaryNode && <div className="mb-4">{summaryNode}</div>}
 
-        {/* Hidden keyboard input for desktop typing */}
-        <input
-          ref={inputRef}
-          type="password"
-          inputMode="numeric"
-          maxLength={4}
-          value={pin}
-          onChange={(e) => {
-            const val = e.target.value.replace(/\D/g, '').slice(0, 4);
-            setPin(val);
-            setError('');
-            if (val.length === 4) {
-              setTimeout(() => submitPin(val), 80);
-            }
-          }}
-          className="sr-only"
-          aria-label="4-digit PIN"
-        />
-
-        {/* PIN dots */}
-        <div
-          className="flex justify-center gap-3 mb-4 cursor-text"
-          onClick={() => inputRef.current?.focus()}
-        >
+        {/* PIN dots (non-input display so password managers cannot attach) */}
+        <div className="flex justify-center gap-3 mb-4 select-none" aria-label="4-digit PIN display">
           {[0, 1, 2, 3].map((idx) => (
             <div
               key={idx}
@@ -120,7 +126,7 @@ export function PinModal({
           </p>
         )}
 
-        {/* Touch-friendly keypad */}
+        {/* Touch & click-friendly keypad */}
         <div className="grid grid-cols-3 gap-2">
           {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((d) => (
             <button

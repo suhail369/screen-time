@@ -17,9 +17,11 @@ interface ChildCardProps {
   childId: ChildId;
   nowMs: number;
   isAdmin: boolean;
+  isBusy?: boolean;
   onStart: (childId: ChildId) => void;
   onPause: (childId: ChildId) => void;
   onStop: (childId: ChildId, isRemoteForce?: boolean) => void;
+  onDiscard?: (childId: ChildId) => void;
   onChangeTag: (childId: ChildId, tag: ActivityTag) => void;
   onQuickAdjustment: (childId: ChildId, minutesDelta: number, reason: string) => void;
   onForgiveToday: (childId: ChildId, date: string) => void;
@@ -59,9 +61,11 @@ export function ChildCard({
   childId,
   nowMs,
   isAdmin,
+  isBusy = false,
   onStart,
   onPause,
   onStop,
+  onDiscard,
   onChangeTag,
   onQuickAdjustment,
   onForgiveToday,
@@ -264,8 +268,9 @@ export function ChildCard({
         {!isRunning ? (
           <button
             type="button"
+            disabled={isBusy}
             onClick={() => onStart(childId)}
-            className={`${hasPausedSession ? 'col-span-1' : 'col-span-2'} inline-flex items-center justify-center gap-2 py-3.5 px-4 rounded-2xl font-bold text-sm sm:text-base shadow-sm transition-all cursor-pointer ${theme.primaryBtn}`}
+            className={`${hasPausedSession ? 'col-span-1' : 'col-span-2'} inline-flex items-center justify-center gap-2 py-3.5 px-4 rounded-2xl font-bold text-sm sm:text-base shadow-sm transition-all cursor-pointer disabled:opacity-60 ${theme.primaryBtn}`}
           >
             <Play className="w-5 h-5 fill-current" />
             {hasPausedSession ? 'Resume' : 'Start Session'}
@@ -273,8 +278,9 @@ export function ChildCard({
         ) : (
           <button
             type="button"
+            disabled={isBusy}
             onClick={() => onPause(childId)}
-            className="inline-flex items-center justify-center gap-2 py-3.5 px-4 rounded-2xl font-bold text-sm sm:text-base bg-amber-500 hover:bg-amber-600 text-white shadow-sm transition-all cursor-pointer"
+            className="inline-flex items-center justify-center gap-2 py-3.5 px-4 rounded-2xl font-bold text-sm sm:text-base bg-amber-500 hover:bg-amber-600 text-white shadow-sm transition-all cursor-pointer disabled:opacity-60"
           >
             <Pause className="w-5 h-5 fill-current" />
             Pause
@@ -284,8 +290,9 @@ export function ChildCard({
         {(isRunning || hasPausedSession) && (
           <button
             type="button"
+            disabled={isBusy}
             onClick={() => onStop(childId, false)}
-            className="inline-flex items-center justify-center gap-2 py-3.5 px-4 rounded-2xl font-bold text-sm sm:text-base bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 shadow-sm transition-all cursor-pointer"
+            className="inline-flex items-center justify-center gap-2 py-3.5 px-4 rounded-2xl font-bold text-sm sm:text-base bg-slate-900 hover:bg-slate-800 dark:bg-slate-100 dark:hover:bg-white text-white dark:text-slate-900 shadow-sm transition-all cursor-pointer disabled:opacity-60"
           >
             <Square className="w-4 h-4 fill-current" />
             Stop &amp; Log
@@ -306,8 +313,9 @@ export function ChildCard({
             {isRunning && (
               <button
                 type="button"
+                disabled={isBusy}
                 onClick={() => onPause(childId)}
-                className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
               >
                 Remote Pause
               </button>
@@ -315,10 +323,22 @@ export function ChildCard({
             {(isRunning || hasPausedSession) && (
               <button
                 type="button"
+                disabled={isBusy}
                 onClick={() => onStop(childId, true)}
-                className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
               >
                 Force Stop
+              </button>
+            )}
+            {(isRunning || hasPausedSession) && onDiscard && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => onDiscard(childId)}
+                className="px-2.5 py-1.5 rounded-lg border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/50 text-xs font-semibold cursor-pointer disabled:opacity-60"
+                title="Clear stuck timer without saving a log"
+              >
+                Reset (Discard)
               </button>
             )}
             <button

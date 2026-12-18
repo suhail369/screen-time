@@ -6,6 +6,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   setDoc,
   writeBatch,
 } from 'firebase/firestore';
@@ -223,22 +224,34 @@ export function subscribeToAppState(callbacks: SyncSubscriptionCallbacks): () =>
   };
 }
 
-async function saveConfigPartial(
+/**
+ * Runs a field-level atomic update on `screentime/shared` using a Firestore transaction
+ * so a stale tab/device NEVER overwrites unrelated fields (like another child's timer).
+ */
+async function mutateSharedConfig(
   currentState: AppState,
-  updater: (config: SharedConfigState) => SharedConfigState
+  applyToConfig: (serverConfig: SharedConfigState, nowMs: number) => {
+    localConfig: SharedConfigState;
+    firestorePatch: Record<string, unknown>;
+    newScreenSession?: SessionLog | null;
+    newStudySession?: StudySessionLog | null;
+  } | null
 ): Promise<void> {
-  const { sessions: _sessions, studySessions: _studySessions, ...currentConfig } = currentState;
-  const nextConfig = updater({
-    ...currentConfig,
-    updatedAt: Date.now(),
-  });
-
+  const nowMs = Date.now();
   const db = getFirestoreDb();
+
   if (!isCloudConfigured || !db) {
+    const { sessions, studySessions, ...currentConfig } = currentState;
+    const outcome = applyToConfig(normalizeConfigState(currentConfig), nowMs);
+    if (!outcome) return;
+
     const nextApp: AppState = {
-      ...nextConfig,
-      sessions: currentState.sessions,
-      studySessions: currentState.studySessions,
+      ...outcome.localConfig,
+      updatedAt: nowMs,
+      sessions: outcome.newScreenSession ? [outcome.newScreenSession, ...sessions] : sessions,
+      studySessions: outcome.newStudySession
+        ? [outcome.newStudySession, ...studySessions]
+        : studySessions,
     };
     writeLocalState(nextApp);
     notifyLocalListeners(nextApp);
@@ -246,48 +259,43 @@ async function saveConfigPartial(
   }
 
   const configRef = doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID);
-  await setDoc(configRef, nextConfig);
-}
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(configRef);
+    const serverConfig = snap.exists()
+      ? normalizeConfigState(snap.data() as SharedConfigState)
+      : createInitialConfigState(toLocalDateKey(nowMs));
 
-async function persistSessionAndConfig(
-  currentState: AppState,
-  newSession: SessionLog | null,
-  updater: (config: SharedConfigState) => SharedConfigState
-): Promise<void> {
-  const { sessions, studySessions, ...currentConfig } = currentState;
-  const nextConfig = updater({
-    ...currentConfig,
-    updatedAt: Date.now(),
+    const outcome = applyToConfig(serverConfig, nowMs);
+    if (!outcome) return;
+
+    if (!snap.exists()) {
+      tx.set(configRef, { ...outcome.localConfig, updatedAt: nowMs });
+    } else {
+      tx.update(configRef, { ...outcome.firestorePatch, updatedAt: nowMs });
+    }
+
+    if (outcome.newScreenSession) {
+      const sessionRef = doc(
+        db,
+        CONFIG_COLLECTION,
+        CONFIG_DOC_ID,
+        SESSIONS_SUBCOLLECTION,
+        outcome.newScreenSession.id
+      );
+      tx.set(sessionRef, outcome.newScreenSession);
+    }
+
+    if (outcome.newStudySession) {
+      const studyRef = doc(
+        db,
+        CONFIG_COLLECTION,
+        CONFIG_DOC_ID,
+        STUDY_SESSIONS_SUBCOLLECTION,
+        outcome.newStudySession.id
+      );
+      tx.set(studyRef, outcome.newStudySession);
+    }
   });
-
-  const db = getFirestoreDb();
-  if (!isCloudConfigured || !db) {
-    const nextSessions = newSession ? [newSession, ...sessions] : sessions;
-    const nextApp: AppState = {
-      ...nextConfig,
-      sessions: nextSessions,
-      studySessions,
-    };
-    writeLocalState(nextApp);
-    notifyLocalListeners(nextApp);
-    return;
-  }
-
-  const batch = writeBatch(db);
-  const configRef = doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID);
-  batch.set(configRef, nextConfig);
-
-  if (newSession) {
-    const sessionRef = doc(
-      db,
-      CONFIG_COLLECTION,
-      CONFIG_DOC_ID,
-      SESSIONS_SUBCOLLECTION,
-      newSession.id
-    );
-    batch.set(sessionRef, newSession);
-  }
-  await batch.commit();
 }
 
 /**
@@ -295,46 +303,48 @@ async function persistSessionAndConfig(
  * Stores UTC `sessionStartTime` so all connected devices tick locally with zero per-second writes.
  */
 export async function startChildTimer(state: AppState, childId: ChildId): Promise<void> {
-  const nowMs = Date.now();
-  const todayDate = toLocalDateKey(nowMs);
-  const prev = state.timers[childId];
-  if (prev.sessionStartTime !== null) return; // Already running
+  await mutateSharedConfig(state, (cfg, nowMs) => {
+    const todayDate = toLocalDateKey(nowMs);
+    const prev = cfg.timers[childId];
+    if (prev.sessionStartTime !== null) return null; // Already running on server
 
-  // If there's an unlogged paused session from an earlier day, finalize it onto that day first
-  let staleSession: SessionLog | null = null;
-  let accumulatedToday = prev.accumulatedSecondsToday;
-  let firstStart = prev.currentSessionFirstStart;
+    // If there's an unlogged paused session from an earlier day, finalize it onto that day first
+    let staleSession: SessionLog | null = null;
+    let accumulatedToday = prev.accumulatedSecondsToday;
+    let firstStart = prev.currentSessionFirstStart;
 
-  if (prev.lastActiveDate !== todayDate) {
-    if (accumulatedToday > 0) {
-      const startTs = firstStart ?? nowMs - accumulatedToday * 1000;
-      staleSession = {
-        id: generateId('sess'),
-        childId,
-        date: prev.lastActiveDate,
-        startTime: startTs,
-        endTime: startTs + accumulatedToday * 1000,
-        durationSeconds: accumulatedToday,
-        tag: prev.activeTag,
-        note: 'Auto-logged from previous day',
-      };
+    if (prev.lastActiveDate !== todayDate) {
+      if (accumulatedToday > 0) {
+        const startTs = firstStart ?? nowMs - accumulatedToday * 1000;
+        staleSession = {
+          id: generateId('sess'),
+          childId,
+          date: prev.lastActiveDate,
+          startTime: startTs,
+          endTime: startTs + accumulatedToday * 1000,
+          durationSeconds: accumulatedToday,
+          tag: prev.activeTag,
+          note: 'Auto-logged from previous day',
+        };
+      }
+      accumulatedToday = 0;
+      firstStart = null;
     }
-    accumulatedToday = 0;
-    firstStart = null;
-  }
 
-  const nextTimer: LiveTimerState = {
-    ...prev,
-    sessionStartTime: nowMs,
-    accumulatedSecondsToday: accumulatedToday,
-    lastActiveDate: todayDate,
-    currentSessionFirstStart: firstStart ?? nowMs,
-  };
+    const nextTimer: LiveTimerState = {
+      ...prev,
+      sessionStartTime: nowMs,
+      accumulatedSecondsToday: accumulatedToday,
+      lastActiveDate: todayDate,
+      currentSessionFirstStart: firstStart ?? nowMs,
+    };
 
-  await persistSessionAndConfig(state, staleSession, (cfg) => ({
-    ...cfg,
-    timers: { ...cfg.timers, [childId]: nextTimer },
-  }));
+    return {
+      localConfig: { ...cfg, timers: { ...cfg.timers, [childId]: nextTimer } },
+      firestorePatch: { [`timers.${childId}`]: nextTimer },
+      newScreenSession: staleSession,
+    };
+  });
 }
 
 /**
@@ -345,25 +355,26 @@ export async function pauseChildTimer(
   childId: ChildId,
   _remoteNote?: string
 ): Promise<void> {
-  const nowMs = Date.now();
-  const todayDate = toLocalDateKey(nowMs);
-  const prev = state.timers[childId];
-  if (prev.sessionStartTime === null) return;
+  await mutateSharedConfig(state, (cfg, nowMs) => {
+    const todayDate = toLocalDateKey(nowMs);
+    const prev = cfg.timers[childId];
+    if (prev.sessionStartTime === null) return null;
 
-  const segmentSecs = getActiveSegmentSeconds(prev, nowMs);
-  const baseSecs = prev.lastActiveDate === todayDate ? prev.accumulatedSecondsToday : 0;
+    const segmentSecs = getActiveSegmentSeconds(prev, nowMs);
+    const baseSecs = prev.lastActiveDate === todayDate ? prev.accumulatedSecondsToday : 0;
 
-  const nextTimer: LiveTimerState = {
-    ...prev,
-    sessionStartTime: null,
-    accumulatedSecondsToday: baseSecs + segmentSecs,
-    lastActiveDate: todayDate,
-  };
+    const nextTimer: LiveTimerState = {
+      ...prev,
+      sessionStartTime: null,
+      accumulatedSecondsToday: baseSecs + segmentSecs,
+      lastActiveDate: todayDate,
+    };
 
-  await saveConfigPartial(state, (cfg) => ({
-    ...cfg,
-    timers: { ...cfg.timers, [childId]: nextTimer },
-  }));
+    return {
+      localConfig: { ...cfg, timers: { ...cfg.timers, [childId]: nextTimer } },
+      firestorePatch: { [`timers.${childId}`]: nextTimer },
+    };
+  });
 }
 
 /**
@@ -374,41 +385,68 @@ export async function stopAndLogChildTimer(
   childId: ChildId,
   note?: string
 ): Promise<void> {
-  const nowMs = Date.now();
-  const todayDate = toLocalDateKey(nowMs);
-  const prev = state.timers[childId];
+  await mutateSharedConfig(state, (cfg, nowMs) => {
+    const todayDate = toLocalDateKey(nowMs);
+    const prev = cfg.timers[childId];
 
-  const runningSecs = getActiveSegmentSeconds(prev, nowMs);
-  const bankedSecs = prev.accumulatedSecondsToday;
-  const totalSeconds = bankedSecs + runningSecs;
+    const runningSecs = getActiveSegmentSeconds(prev, nowMs);
+    const bankedSecs = prev.accumulatedSecondsToday;
+    const totalSeconds = bankedSecs + runningSecs;
 
-  let newSession: SessionLog | null = null;
-  if (totalSeconds > 0) {
-    const startTs = prev.currentSessionFirstStart ?? nowMs - totalSeconds * 1000;
-    newSession = {
-      id: generateId('sess'),
-      childId,
-      date: prev.lastActiveDate || todayDate,
-      startTime: startTs,
-      endTime: nowMs,
-      durationSeconds: totalSeconds,
-      tag: prev.activeTag,
-      ...(note ? { note } : {}),
+    if (prev.sessionStartTime === null && totalSeconds <= 0) {
+      return null; // Already stopped on server
+    }
+
+    let newSession: SessionLog | null = null;
+    if (totalSeconds > 0) {
+      const startTs = prev.currentSessionFirstStart ?? nowMs - totalSeconds * 1000;
+      newSession = {
+        id: generateId('sess'),
+        childId,
+        date: prev.lastActiveDate || todayDate,
+        startTime: startTs,
+        endTime: nowMs,
+        durationSeconds: totalSeconds,
+        tag: prev.activeTag,
+        ...(note ? { note } : {}),
+      };
+    }
+
+    const nextTimer: LiveTimerState = {
+      ...prev,
+      sessionStartTime: null,
+      accumulatedSecondsToday: 0,
+      lastActiveDate: todayDate,
+      currentSessionFirstStart: null,
     };
-  }
 
-  const nextTimer: LiveTimerState = {
-    ...prev,
-    sessionStartTime: null,
-    accumulatedSecondsToday: 0,
-    lastActiveDate: todayDate,
-    currentSessionFirstStart: null,
-  };
+    return {
+      localConfig: { ...cfg, timers: { ...cfg.timers, [childId]: nextTimer } },
+      firestorePatch: { [`timers.${childId}`]: nextTimer },
+      newScreenSession: newSession,
+    };
+  });
+}
 
-  await persistSessionAndConfig(state, newSession, (cfg) => ({
-    ...cfg,
-    timers: { ...cfg.timers, [childId]: nextTimer },
-  }));
+/**
+ * Parent-only reset: clears a stuck/accidental screen-time timer without logging a session.
+ */
+export async function discardChildTimer(state: AppState, childId: ChildId): Promise<void> {
+  await mutateSharedConfig(state, (cfg, nowMs) => {
+    const todayDate = toLocalDateKey(nowMs);
+    const prev = cfg.timers[childId];
+    const nextTimer: LiveTimerState = {
+      ...prev,
+      sessionStartTime: null,
+      accumulatedSecondsToday: 0,
+      lastActiveDate: todayDate,
+      currentSessionFirstStart: null,
+    };
+    return {
+      localConfig: { ...cfg, timers: { ...cfg.timers, [childId]: nextTimer } },
+      firestorePatch: { [`timers.${childId}`]: nextTimer },
+    };
+  });
 }
 
 export async function setChildActivityTag(
@@ -416,22 +454,25 @@ export async function setChildActivityTag(
   childId: ChildId,
   tag: ActivityTag
 ): Promise<void> {
-  await saveConfigPartial(state, (cfg) => ({
-    ...cfg,
-    timers: {
-      ...cfg.timers,
-      [childId]: {
-        ...cfg.timers[childId],
-        activeTag: tag,
+  await mutateSharedConfig(state, (cfg) => ({
+    localConfig: {
+      ...cfg,
+      timers: {
+        ...cfg.timers,
+        [childId]: {
+          ...cfg.timers[childId],
+          activeTag: tag,
+        },
       },
     },
+    firestorePatch: { [`timers.${childId}.activeTag`]: tag },
   }));
 }
 
 export async function updateGlobalRules(state: AppState, rules: GlobalRules): Promise<void> {
-  await saveConfigPartial(state, (cfg) => ({
-    ...cfg,
-    rules,
+  await mutateSharedConfig(state, (cfg) => ({
+    localConfig: { ...cfg, rules },
+    firestorePatch: { rules },
   }));
 }
 
@@ -443,17 +484,23 @@ export async function addDayOverride(
     ...override,
     id: generateId('ov'),
   };
-  await saveConfigPartial(state, (cfg) => ({
-    ...cfg,
-    overrides: [...cfg.overrides, newOverride],
-  }));
+  await mutateSharedConfig(state, (cfg) => {
+    const nextOverrides = [...cfg.overrides, newOverride];
+    return {
+      localConfig: { ...cfg, overrides: nextOverrides },
+      firestorePatch: { overrides: nextOverrides },
+    };
+  });
 }
 
 export async function deleteDayOverride(state: AppState, overrideId: string): Promise<void> {
-  await saveConfigPartial(state, (cfg) => ({
-    ...cfg,
-    overrides: cfg.overrides.filter((o) => o.id !== overrideId),
-  }));
+  await mutateSharedConfig(state, (cfg) => {
+    const nextOverrides = cfg.overrides.filter((o) => o.id !== overrideId);
+    return {
+      localConfig: { ...cfg, overrides: nextOverrides },
+      firestorePatch: { overrides: nextOverrides },
+    };
+  });
 }
 
 export async function addManualAdjustment(
@@ -465,17 +512,23 @@ export async function addManualAdjustment(
     id: generateId('adj'),
     createdAt: Date.now(),
   };
-  await saveConfigPartial(state, (cfg) => ({
-    ...cfg,
-    adjustments: [newAdj, ...cfg.adjustments],
-  }));
+  await mutateSharedConfig(state, (cfg) => {
+    const nextAdjustments = [newAdj, ...cfg.adjustments];
+    return {
+      localConfig: { ...cfg, adjustments: nextAdjustments },
+      firestorePatch: { adjustments: nextAdjustments },
+    };
+  });
 }
 
 export async function deleteManualAdjustment(state: AppState, adjId: string): Promise<void> {
-  await saveConfigPartial(state, (cfg) => ({
-    ...cfg,
-    adjustments: cfg.adjustments.filter((a) => a.id !== adjId),
-  }));
+  await mutateSharedConfig(state, (cfg) => {
+    const nextAdjustments = cfg.adjustments.filter((a) => a.id !== adjId);
+    return {
+      localConfig: { ...cfg, adjustments: nextAdjustments },
+      firestorePatch: { adjustments: nextAdjustments },
+    };
+  });
 }
 
 export async function toggleForgivenPenalty(
@@ -483,15 +536,16 @@ export async function toggleForgivenPenalty(
   childId: ChildId,
   date: string
 ): Promise<void> {
-  await saveConfigPartial(state, (cfg) => {
+  await mutateSharedConfig(state, (cfg) => {
     const exists = cfg.forgivenPenalties.some(
       (f) => f.childId === childId && f.date === date
     );
+    const nextForgiven = exists
+      ? cfg.forgivenPenalties.filter((f) => !(f.childId === childId && f.date === date))
+      : [...cfg.forgivenPenalties, { childId, date }];
     return {
-      ...cfg,
-      forgivenPenalties: exists
-        ? cfg.forgivenPenalties.filter((f) => !(f.childId === childId && f.date === date))
-        : [...cfg.forgivenPenalties, { childId, date }],
+      localConfig: { ...cfg, forgivenPenalties: nextForgiven },
+      firestorePatch: { forgivenPenalties: nextForgiven },
     };
   });
 }
@@ -609,38 +663,40 @@ export async function importFullAppState(imported: AppState): Promise<void> {
  * ========================================================================== */
 
 export async function startStudyTimer(state: AppState, childId: ChildId): Promise<void> {
-  const nowMs = Date.now();
-  const prev = state.studyTimers[childId];
-  if (prev.sessionStartTime !== null) return;
+  await mutateSharedConfig(state, (cfg, nowMs) => {
+    const prev = cfg.studyTimers[childId];
+    if (prev.sessionStartTime !== null) return null;
 
-  const nextTimer: StudyTimerState = {
-    ...prev,
-    sessionStartTime: nowMs,
-    currentSessionFirstStart: prev.currentSessionFirstStart ?? nowMs,
-  };
+    const nextTimer: StudyTimerState = {
+      ...prev,
+      sessionStartTime: nowMs,
+      currentSessionFirstStart: prev.currentSessionFirstStart ?? nowMs,
+    };
 
-  await saveConfigPartial(state, (cfg) => ({
-    ...cfg,
-    studyTimers: { ...cfg.studyTimers, [childId]: nextTimer },
-  }));
+    return {
+      localConfig: { ...cfg, studyTimers: { ...cfg.studyTimers, [childId]: nextTimer } },
+      firestorePatch: { [`studyTimers.${childId}`]: nextTimer },
+    };
+  });
 }
 
 export async function pauseStudyTimer(state: AppState, childId: ChildId): Promise<void> {
-  const nowMs = Date.now();
-  const prev = state.studyTimers[childId];
-  if (prev.sessionStartTime === null) return;
+  await mutateSharedConfig(state, (cfg, nowMs) => {
+    const prev = cfg.studyTimers[childId];
+    if (prev.sessionStartTime === null) return null;
 
-  const segmentSecs = Math.max(0, Math.floor((nowMs - prev.sessionStartTime) / 1000));
-  const nextTimer: StudyTimerState = {
-    ...prev,
-    sessionStartTime: null,
-    accumulatedSeconds: prev.accumulatedSeconds + segmentSecs,
-  };
+    const segmentSecs = Math.max(0, Math.floor((nowMs - prev.sessionStartTime) / 1000));
+    const nextTimer: StudyTimerState = {
+      ...prev,
+      sessionStartTime: null,
+      accumulatedSeconds: prev.accumulatedSeconds + segmentSecs,
+    };
 
-  await saveConfigPartial(state, (cfg) => ({
-    ...cfg,
-    studyTimers: { ...cfg.studyTimers, [childId]: nextTimer },
-  }));
+    return {
+      localConfig: { ...cfg, studyTimers: { ...cfg.studyTimers, [childId]: nextTimer } },
+      firestorePatch: { [`studyTimers.${childId}`]: nextTimer },
+    };
+  });
 }
 
 export async function stopAndLogStudyTimer(
@@ -649,61 +705,64 @@ export async function stopAndLogStudyTimer(
   notes: string,
   subject?: string
 ): Promise<void> {
-  const nowMs = Date.now();
-  const prev = state.studyTimers[childId];
-  const runningSecs =
-    prev.sessionStartTime !== null
-      ? Math.max(0, Math.floor((nowMs - prev.sessionStartTime) / 1000))
-      : 0;
-  const totalSeconds = Math.max(1, prev.accumulatedSeconds + runningSecs);
+  await mutateSharedConfig(state, (cfg, nowMs) => {
+    const prev = cfg.studyTimers[childId];
+    const runningSecs =
+      prev.sessionStartTime !== null
+        ? Math.max(0, Math.floor((nowMs - prev.sessionStartTime) / 1000))
+        : 0;
+    const totalSeconds = prev.accumulatedSeconds + runningSecs;
 
-  const startTs = prev.currentSessionFirstStart ?? nowMs - totalSeconds * 1000;
-  const newStudySession: StudySessionLog = {
-    id: generateId('study'),
-    childId,
-    childName: CHILDREN[childId].name,
-    date: toLocalDateKey(startTs),
-    startTime: startTs,
-    endTime: nowMs,
-    durationSeconds: totalSeconds,
-    durationMinutes: Math.round((totalSeconds / 60) * 10) / 10,
-    notes: notes.trim(),
-    ...(subject?.trim() ? { subject: subject.trim() } : {}),
-  };
+    if (prev.sessionStartTime === null && totalSeconds <= 0) {
+      return null; // Already stopped on server
+    }
 
-  const nextTimer: StudyTimerState = {
-    childId,
-    sessionStartTime: null,
-    accumulatedSeconds: 0,
-    currentSessionFirstStart: null,
-  };
-
-  const { sessions, studySessions, ...currentConfig } = state;
-  const nextConfig: SharedConfigState = {
-    ...currentConfig,
-    studyTimers: { ...currentConfig.studyTimers, [childId]: nextTimer },
-    updatedAt: nowMs,
-  };
-
-  const db = getFirestoreDb();
-  if (!isCloudConfigured || !db) {
-    const nextApp: AppState = {
-      ...nextConfig,
-      sessions,
-      studySessions: [newStudySession, ...studySessions],
+    const finalSeconds = Math.max(1, totalSeconds);
+    const startTs = prev.currentSessionFirstStart ?? nowMs - finalSeconds * 1000;
+    const newStudySession: StudySessionLog = {
+      id: generateId('study'),
+      childId,
+      childName: CHILDREN[childId].name,
+      date: toLocalDateKey(startTs),
+      startTime: startTs,
+      endTime: nowMs,
+      durationSeconds: finalSeconds,
+      durationMinutes: Math.round((finalSeconds / 60) * 10) / 10,
+      notes: notes.trim(),
+      ...(subject?.trim() ? { subject: subject.trim() } : {}),
     };
-    writeLocalState(nextApp);
-    notifyLocalListeners(nextApp);
-    return;
-  }
 
-  const batch = writeBatch(db);
-  batch.set(doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID), nextConfig);
-  batch.set(
-    doc(db, CONFIG_COLLECTION, CONFIG_DOC_ID, STUDY_SESSIONS_SUBCOLLECTION, newStudySession.id),
-    newStudySession
-  );
-  await batch.commit();
+    const nextTimer: StudyTimerState = {
+      childId,
+      sessionStartTime: null,
+      accumulatedSeconds: 0,
+      currentSessionFirstStart: null,
+    };
+
+    return {
+      localConfig: { ...cfg, studyTimers: { ...cfg.studyTimers, [childId]: nextTimer } },
+      firestorePatch: { [`studyTimers.${childId}`]: nextTimer },
+      newStudySession,
+    };
+  });
+}
+
+/**
+ * Parent-only reset: clears a stuck/accidental study stopwatch without logging a session.
+ */
+export async function discardStudyTimer(state: AppState, childId: ChildId): Promise<void> {
+  await mutateSharedConfig(state, (cfg) => {
+    const nextTimer: StudyTimerState = {
+      childId,
+      sessionStartTime: null,
+      accumulatedSeconds: 0,
+      currentSessionFirstStart: null,
+    };
+    return {
+      localConfig: { ...cfg, studyTimers: { ...cfg.studyTimers, [childId]: nextTimer } },
+      firestorePatch: { [`studyTimers.${childId}`]: nextTimer },
+    };
+  });
 }
 
 export async function upsertStudySessionLog(

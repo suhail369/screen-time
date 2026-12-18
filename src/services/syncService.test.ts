@@ -12,6 +12,8 @@ import {
   addManualAdjustment,
   deleteSessionLog,
   deleteStudySessionLog,
+  discardChildTimer,
+  discardStudyTimer,
   pauseChildTimer,
   pauseStudyTimer,
   startChildTimer,
@@ -189,6 +191,42 @@ describe('syncService regression suite (Demo / Local Mode)', () => {
     expect(
       latestState!.forgivenPenalties.some((f) => f.childId === 'rehaan' && f.date === '2026-12-16')
     ).toBe(false);
+
+    unsub();
+  });
+
+  it('prevents double-stop phantom logs and supports discarding stuck timers', async () => {
+    let latestState: AppState | null = null;
+    const unsub = subscribeToAppState({
+      onState: (s) => {
+        latestState = s;
+      },
+      onStatus: () => {},
+    });
+
+    const initialScreenCount = latestState!.sessions.length;
+    const initialStudyCount = latestState!.studySessions.length;
+
+    // Stopping already-idle timers must be a safe no-op
+    await stopAndLogChildTimer(latestState!, 'rehaan');
+    await stopAndLogStudyTimer(latestState!, 'rehaan', 'Ignored');
+    expect(latestState!.sessions.length).toBe(initialScreenCount);
+    expect(latestState!.studySessions.length).toBe(initialStudyCount);
+
+    // Start both timers for Rehaan, then discard without logging
+    await startChildTimer(latestState!, 'rehaan');
+    await startStudyTimer(latestState!, 'rehaan');
+    expect(latestState!.timers.rehaan.sessionStartTime).not.toBeNull();
+    expect(latestState!.studyTimers.rehaan.sessionStartTime).not.toBeNull();
+
+    await discardChildTimer(latestState!, 'rehaan');
+    await discardStudyTimer(latestState!, 'rehaan');
+    expect(latestState!.timers.rehaan.sessionStartTime).toBeNull();
+    expect(latestState!.timers.rehaan.accumulatedSecondsToday).toBe(0);
+    expect(latestState!.studyTimers.rehaan.sessionStartTime).toBeNull();
+    expect(latestState!.studyTimers.rehaan.accumulatedSeconds).toBe(0);
+    expect(latestState!.sessions.length).toBe(initialScreenCount);
+    expect(latestState!.studySessions.length).toBe(initialStudyCount);
 
     unsub();
   });

@@ -18,6 +18,8 @@ import {
   deleteManualAdjustment,
   deleteSessionLog,
   deleteStudySessionLog,
+  discardChildTimer,
+  discardStudyTimer,
   importFullAppState,
   pauseChildTimer,
   pauseStudyTimer,
@@ -113,6 +115,12 @@ export function App() {
     elapsedSeconds: number;
   } | null>(null);
   const [editingStudySession, setEditingStudySession] = useState<StudySessionLog | null>(null);
+  const [busyChildren, setBusyChildren] = useState<Record<ChildId, boolean>>({
+    rehaan: false,
+    jahaan: false,
+  });
+  const [actionError, setActionError] = useState<string | null>(null);
+  const busyRef = useRef<Record<ChildId, boolean>>({ rehaan: false, jahaan: false });
 
   const prevRemainingRef = useRef<Record<ChildId, number | null>>({
     rehaan: null,
@@ -239,58 +247,84 @@ export function App() {
     );
   }
 
+  const runChildAction = async (childId: ChildId, fn: () => Promise<void>) => {
+    if (busyRef.current[childId]) return;
+    busyRef.current[childId] = true;
+    setBusyChildren((prev) => ({ ...prev, [childId]: true }));
+    setActionError(null);
+    try {
+      await fn();
+      setNowMs(Date.now());
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to sync timer action. Check connection.'
+      );
+    } finally {
+      busyRef.current[childId] = false;
+      setBusyChildren((prev) => ({ ...prev, [childId]: false }));
+    }
+  };
+
   const handleStart = async (childId: ChildId) => {
     if (activeAccount !== 'parent' && activeAccount !== childId) return;
-    await startChildTimer(appState, childId);
-    setNowMs(Date.now());
+    await runChildAction(childId, () => startChildTimer(appState, childId));
   };
 
   const handlePause = async (childId: ChildId) => {
     if (activeAccount !== 'parent' && activeAccount !== childId) return;
-    await pauseChildTimer(appState, childId);
-    setNowMs(Date.now());
+    await runChildAction(childId, () => pauseChildTimer(appState, childId));
   };
 
   const handleStop = async (childId: ChildId, isRemoteForce = false) => {
     if (activeAccount !== 'parent' && activeAccount !== childId) return;
-    await stopAndLogChildTimer(
-      appState,
-      childId,
-      isRemoteForce ? 'Force-stopped by Parent' : undefined
+    await runChildAction(childId, () =>
+      stopAndLogChildTimer(
+        appState,
+        childId,
+        isRemoteForce ? 'Force-stopped by Parent' : undefined
+      )
     );
-    setNowMs(Date.now());
+  };
+
+  const handleDiscardScreen = async (childId: ChildId) => {
+    if (activeAccount !== 'parent') return;
+    await runChildAction(childId, () => discardChildTimer(appState, childId));
   };
 
   const handleChangeTag = async (childId: ChildId, tag: ActivityTag) => {
     if (activeAccount !== 'parent' && activeAccount !== childId) return;
-    await setChildActivityTag(appState, childId, tag);
+    await runChildAction(childId, () => setChildActivityTag(appState, childId, tag));
   };
 
   // Study timer handlers
   const handleStartStudy = async (childId: ChildId) => {
     if (activeAccount !== 'parent' && activeAccount !== childId) return;
-    await startStudyTimer(appState, childId);
-    setNowMs(Date.now());
+    await runChildAction(childId, () => startStudyTimer(appState, childId));
   };
 
   const handlePauseStudy = async (childId: ChildId) => {
     if (activeAccount !== 'parent' && activeAccount !== childId) return;
-    await pauseStudyTimer(appState, childId);
-    setNowMs(Date.now());
+    await runChildAction(childId, () => pauseStudyTimer(appState, childId));
+  };
+
+  const handleDiscardStudy = async (childId: ChildId) => {
+    if (activeAccount !== 'parent') return;
+    await runChildAction(childId, () => discardStudyTimer(appState, childId));
   };
 
   const handleRequestStopAndLogStudy = async (childId: ChildId) => {
     if (activeAccount !== 'parent' && activeAccount !== childId) return;
-    const currentNow = Date.now();
-    const timer = appState.studyTimers[childId];
-    const elapsedSeconds = getStudyElapsedSeconds(timer, currentNow);
-    if (timer.sessionStartTime !== null) {
-      await pauseStudyTimer(appState, childId);
-    }
-    setNowMs(currentNow);
-    setEditingStudySession(null);
-    setLiveStudyStop({ childId, elapsedSeconds });
-    setStudyModalOpen(true);
+    await runChildAction(childId, async () => {
+      const currentNow = Date.now();
+      const timer = appState.studyTimers[childId];
+      const elapsedSeconds = getStudyElapsedSeconds(timer, currentNow);
+      if (timer.sessionStartTime !== null) {
+        await pauseStudyTimer(appState, childId);
+      }
+      setEditingStudySession(null);
+      setLiveStudyStop({ childId, elapsedSeconds });
+      setStudyModalOpen(true);
+    });
   };
 
   const isParent = activeAccount === 'parent';
@@ -375,6 +409,18 @@ export function App() {
       />
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 space-y-8">
+        {actionError && (
+          <div className="rounded-2xl bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-800 px-4 py-3 flex items-center justify-between gap-3 text-xs sm:text-sm text-red-700 dark:text-red-300 font-semibold">
+            <span>{actionError}</span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="px-2 py-1 rounded-lg hover:bg-red-100 dark:hover:bg-red-900/60 text-xs cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {!activeAccount ? (
           <ProfileGate
             state={appState}
@@ -461,9 +507,11 @@ export function App() {
                       childId={childId}
                       nowMs={nowMs}
                       isAdmin={isParent}
+                      isBusy={busyChildren[childId]}
                       onStart={handleStart}
                       onPause={handlePause}
                       onStop={handleStop}
+                      onDiscard={isParent ? handleDiscardScreen : undefined}
                       onChangeTag={handleChangeTag}
                       onQuickAdjustment={(cid, delta, reason) =>
                         addManualAdjustment(appState, {
@@ -530,9 +578,11 @@ export function App() {
                       childId={childId}
                       nowMs={nowMs}
                       isAdmin={isParent}
+                      isBusy={busyChildren[childId]}
                       onStart={handleStartStudy}
                       onPause={handlePauseStudy}
                       onRequestStopAndLog={handleRequestStopAndLogStudy}
+                      onDiscard={isParent ? handleDiscardStudy : undefined}
                     />
                   ))}
                 </div>
